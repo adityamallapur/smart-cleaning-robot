@@ -1,0 +1,12 @@
+build/
+install/
+log/
+__pycache__/
+*.pyc
+*.bak
+*.log
+src/rf2o_laser_odometry/
+frames_*
+scan_time
+src/robot_navigation/odom:
+*.save
