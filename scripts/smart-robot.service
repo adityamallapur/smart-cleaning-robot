@@ -1,0 +1,15 @@
+[Unit]
+Description=Smart cleaning robot (wheels, brush, phone panel)
+After=network.target
+
+[Service]
+Type=simple
+User=aditya
+WorkingDirectory=/home/aditya
+Environment=LG_WD=/tmp
+ExecStart=/home/aditya/smart_cleaning_ws/scripts/start_robot.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

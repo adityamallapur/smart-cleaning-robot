@@ -24,10 +24,12 @@ import numpy as np
 import rclpy
 from PIL import Image
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import Path
+from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformListener, TransformException
 
@@ -62,6 +64,13 @@ PAGE = """<!DOCTYPE html>
         background:#b00020;font-size:22px;font-weight:bold;padding:20px 8px;
         box-shadow:0 2px 6px rgba(0,0,0,.4)}
  #sel{font-size:14px;margin:6px 2px;color:#333}
+ #alignBtn{width:100%;margin-top:10px;background:#0969da;font-size:15px;padding:13px}
+ #alignPanel{display:none;background:#fff;border-radius:10px;padding:10px;margin-top:10px}
+ .row{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:6px 0}
+ .row button{font-size:15px;padding:12px 2px;background:#57606a}
+ #setpos{width:100%;background:#2da44e;margin-top:6px}
+ #cancelAlign{width:100%;background:#6e7781;margin-top:6px;padding:12px}
+ .lbl{font-size:13px;color:#444;margin-top:6px}
 </style></head><body>
 <button id="estop" onclick="estopBot()">&#9888; EMERGENCY STOP</button>
 <h1>Smart Cleaning Robot</h1>
@@ -69,6 +78,9 @@ PAGE = """<!DOCTYPE html>
 <div id="wrap"><img id="map" src="/map.png"><canvas id="ov"></canvas></div>
 <div class="note">Red-tinted area = too close to a wall (not allowed).
 Triangle = robot, green dot = source, orange = selected point.</div>
+<div class="opts"><label><input type="checkbox" id="scan" checked>
+ Show the LiDAR scan (red dots). If they do not sit on the black walls,
+ the robot's position is wrong.</label></div>
 <div id="sel">Tap a point on the map.</div>
 <div class="opts">
  <label><input type="checkbox" id="clean" checked> Clean at the destination (15 s)</label>
@@ -77,11 +89,30 @@ Triangle = robot, green dot = source, orange = selected point.</div>
 <button id="go" disabled onclick="goBtn()">GO to selected point</button>
 <button id="reset" onclick="resetBot()">RESET: stop and go back to source</button>
 <button id="here" onclick="hereBot()">I placed the robot at SOURCE (re-set position)</button>
+<button id="alignBtn" onclick="toggleAlign()">Set robot position (align scan to walls)</button>
+<div id="alignPanel">
+ <div class="note">1) Touch the map where the robot really is. Drag to point its
+ front. 2) Fine-tune with the buttons until the red dots sit on the black
+ walls. 3) Press SET POSITION.</div>
+ <div class="lbl">Turn (each press 1&deg; or 5&deg;)</div>
+ <div class="row">
+  <button onclick="rot(5)">&#8634; 5&deg;</button><button onclick="rot(1)">&#8634; 1&deg;</button>
+  <button onclick="rot(-1)">&#8635; 1&deg;</button><button onclick="rot(-5)">&#8635; 5&deg;</button>
+ </div>
+ <div class="lbl">Move (each press 2 cm)</div>
+ <div class="row">
+  <button onclick="nudge(-1,0)">&larr;</button><button onclick="nudge(0,-1)">&uarr;</button>
+  <button onclick="nudge(0,1)">&darr;</button><button onclick="nudge(1,0)">&rarr;</button>
+ </div>
+ <button id="setpos" onclick="setPos()">SET POSITION HERE</button>
+ <button id="cancelAlign" onclick="toggleAlign()">Cancel</button>
+</div>
 <script>
 const colors={IDLE:'#2da44e',GOING:'#1f6feb',CLEANING:'#bf8700',
               RETURNING:'#8250df',ERROR:'#d1242f',STARTING:'#999'};
 const img=document.getElementById('map'),cv=document.getElementById('ov');
 let st=null, sel=null, selOk=false, busy=true;
+let align=false, cand=null, dragging=false, scanPts=[];
 function size(){cv.width=img.naturalWidth;cv.height=img.naturalHeight;draw();}
 img.onload=size;
 async function post(u){try{const r=await fetch(u,{method:'POST'});return await r.json();}
@@ -89,6 +120,7 @@ async function post(u){try{const r=await fetch(u,{method:'POST'});return await r
 async function get(u){try{const r=await fetch(u);return await r.json();}
   catch(e){return null}}
 cv.addEventListener('click',async ev=>{
+  if(align)return;
   const r=cv.getBoundingClientRect();
   const fx=(ev.clientX-r.left)/r.width, fy=(ev.clientY-r.top)/r.height;
   sel={fx:fx,fy:fy}; selOk=false; draw();
@@ -97,6 +129,48 @@ cv.addEventListener('click',async ev=>{
   document.getElementById('sel').textContent=c?c.message:'No connection';
   draw(); updButtons();
 });
+function fracOf(ev){const r=cv.getBoundingClientRect();
+  return [(ev.clientX-r.left)/r.width,(ev.clientY-r.top)/r.height];}
+cv.addEventListener('pointerdown',ev=>{
+  if(!align)return;ev.preventDefault();
+  const p=fracOf(ev);
+  cand={fx:p[0],fy:p[1],yaw:(cand?cand.yaw:(st&&st.yaw?st.yaw:0))};
+  dragging=true;try{cv.setPointerCapture(ev.pointerId)}catch(e){}draw();});
+cv.addEventListener('pointermove',ev=>{
+  if(!align||!dragging||!cand)return;
+  const p=fracOf(ev),dx=(p[0]-cand.fx)*cv.width,dy=(p[1]-cand.fy)*cv.height;
+  if(Math.hypot(dx,dy)>8)cand.yaw=Math.atan2(-dy,dx);draw();});
+cv.addEventListener('pointerup',()=>{dragging=false;});
+function toggleAlign(){
+  align=!align;
+  document.getElementById('alignPanel').style.display=align?'block':'none';
+  document.getElementById('alignBtn').style.display=align?'none':'block';
+  cv.style.touchAction=align?'none':'manipulation';
+  if(align){cand=null;sel=null;selOk=false;
+    document.getElementById('sel').textContent='Touch the map where the robot is.';
+    document.getElementById('scan').checked=true;}
+  draw();updButtons();}
+function rot(deg){if(cand){cand.yaw+=deg*Math.PI/180;draw();}}
+function nudge(sx,sy){if(cand&&st&&st.wm){cand.fx+=sx*0.02/st.wm;cand.fy+=sy*0.02/st.hm;draw();}}
+async function setPos(){
+  if(!cand){document.getElementById('msg').textContent='Touch the map first.';return;}
+  if(!confirm('Set the robot position here? Check the red dots sit on the walls.'))return;
+  const r=await post('/api/setpose?fx='+cand.fx+'&fy='+cand.fy+'&yaw='+cand.yaw);
+  document.getElementById('msg').textContent=r.message||'';
+  if(r.ok)toggleAlign();}
+function drawScan(g,fx,fy,yaw){
+  if(!st||!st.wm||!scanPts.length)return;
+  const c=Math.cos(yaw),s=Math.sin(yaw);g.fillStyle='#e5000f';
+  for(const p of scanPts){
+    const xw=p[0]*c-p[1]*s,yw=p[0]*s+p[1]*c;
+    const X=(fx+xw/st.wm)*cv.width,Y=(fy-yw/st.hm)*cv.height;
+    g.fillRect(X-1.5,Y-1.5,3,3);}}
+function tri(g,fx,fy,a,col,L){
+  const x=fx*cv.width,y=fy*cv.height;g.beginPath();
+  g.moveTo(x+Math.cos(a)*L,y+Math.sin(a)*L);
+  g.lineTo(x+Math.cos(a+2.5)*L*0.8,y+Math.sin(a+2.5)*L*0.8);
+  g.lineTo(x+Math.cos(a-2.5)*L*0.8,y+Math.sin(a-2.5)*L*0.8);
+  g.closePath();g.fillStyle=col;g.fill();g.lineWidth=2;g.strokeStyle='#fff';g.stroke();}
 function dot(x,y,rad,col){const g=cv.getContext('2d');g.beginPath();
   g.arc(x*cv.width,y*cv.height,rad,0,6.3);g.fillStyle=col;g.fill();
   g.lineWidth=2;g.strokeStyle='#000';g.stroke();}
@@ -108,20 +182,21 @@ function draw(){
       i?g.lineTo(x,y):g.moveTo(x,y)});
     g.strokeStyle='#1f6feb';g.lineWidth=Math.max(2,u/2);g.stroke();}
   if(st&&st.sx!==undefined)dot(st.sx,st.sy,u,'#2da44e');
-  if(sel)dot(sel.fx,sel.fy,u*1.2,selOk?'#fb8500':'#d1242f');
-  if(st&&st.rx!==null&&st.rx!==undefined){
-    const x=st.rx*cv.width,y=st.ry*cv.height,a=st.ryaw,L=u*1.8;
-    g.beginPath();
-    g.moveTo(x+Math.cos(a)*L,y+Math.sin(a)*L);
-    g.lineTo(x+Math.cos(a+2.5)*L*0.8,y+Math.sin(a+2.5)*L*0.8);
-    g.lineTo(x+Math.cos(a-2.5)*L*0.8,y+Math.sin(a-2.5)*L*0.8);
-    g.closePath();g.fillStyle='#1f6feb';g.fill();g.lineWidth=2;
-    g.strokeStyle='#fff';g.stroke();}
+  if(sel&&!align)dot(sel.fx,sel.fy,u*1.2,selOk?'#fb8500':'#d1242f');
+  const showScan=document.getElementById('scan').checked;
+  if(align&&cand){
+    if(showScan)drawScan(g,cand.fx,cand.fy,cand.yaw);
+    tri(g,cand.fx,cand.fy,-cand.yaw,'#fb8500',u*1.8);
+  }else if(st&&st.rx!==null&&st.rx!==undefined){
+    if(showScan)drawScan(g,st.rx,st.ry,st.yaw);
+    tri(g,st.rx,st.ry,st.ryaw,'#1f6feb',u*1.8);
+  }
 }
 function updButtons(){
   document.getElementById('go').disabled=!(selOk&&st&&st.state==='IDLE');
   document.getElementById('reset').disabled=!st||st.state==='STARTING';
   document.getElementById('here').disabled=!st;
+  document.getElementById('alignBtn').disabled=!(st&&(st.state==='IDLE'||st.state==='ERROR'));
 }
 async function goBtn(){
   const c=document.getElementById('clean').checked?1:0, r=document.getElementById('ret').checked?1:0;
@@ -141,7 +216,8 @@ async function poll(){
   document.getElementById('state').textContent=s.state+(s.target?' - '+s.target:'');
   document.getElementById('msg').textContent=s.message;
   document.getElementById('status').style.borderLeftColor=colors[s.state]||'#999';
-  if(s.state!=='IDLE'){}
+  if(document.getElementById('scan').checked){
+    const sc=await get('/api/scan');scanPts=(sc&&sc.pts)?sc.pts:[];}
   draw();updButtons();
 }
 setInterval(poll,700);poll();
@@ -241,6 +317,8 @@ def make_handler(node):
                 self._send(200, node.view.png, 'image/png')
             elif p == '/api/status':
                 self._send(200, json.dumps(node.status()))
+            elif p == '/api/scan':
+                self._send(200, json.dumps(node.request_scan()))
             elif p == '/api/check':
                 q = self._q(self.path)
                 try:
@@ -266,6 +344,14 @@ def make_handler(node):
                 node.emergency_stop()
                 self._send(200, json.dumps({'ok': True,
                                             'message': 'STOPPED.'}))
+            elif p == '/api/setpose':
+                q = self._q(self.path)
+                try:
+                    res = node.request_setpose(float(q['fx']), float(q['fy']),
+                                               float(q['yaw']))
+                except Exception:
+                    res = {'ok': False, 'message': 'Bad request.'}
+                self._send(200, json.dumps(res))
             elif p == '/api/here':
                 self._send(200, json.dumps(node.request_here()))
             elif p == '/api/reset':
@@ -299,6 +385,8 @@ class MissionManager(Node):
 
         src = [float(v) for v in self.get_parameter('source').value]
         self.source = (src[0], src[1], src[2])
+        # (x, y, yaw_deg, sigma_xy_var, sigma_yaw_var) used for /initialpose
+        self.start_pose = (src[0], src[1], src[2], 0.25, 0.0685)
         self.leg_timeout = float(self.get_parameter('leg_timeout').value)
         self.clean_timeout = float(self.get_parameter('clean_timeout').value)
         self.init_tol = float(
@@ -327,6 +415,9 @@ class MissionManager(Node):
         self.create_subscription(
             Bool, '/cleaning/done', self.on_clean_done, 10)
         self.create_subscription(Path, '/planned_path', self.on_path, 10)
+        self.create_subscription(LaserScan, '/scan', self.on_scan,
+                                 qos_profile_sensor_data)
+        self.scan = None
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -381,7 +472,7 @@ class MissionManager(Node):
         return t.transform.translation.x, t.transform.translation.y, yaw
 
     def publish_initial_pose(self):
-        x, y, yaw_deg = self.source
+        x, y, yaw_deg, cxy, cyaw = self.start_pose
         yaw = math.radians(yaw_deg)
         msg = PoseWithCovarianceStamped()
         msg.header.frame_id = 'map'
@@ -390,11 +481,42 @@ class MissionManager(Node):
         msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
         msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
         cov = [0.0] * 36
-        cov[0] = 0.25
-        cov[7] = 0.25
-        cov[35] = 0.0685
+        cov[0] = cxy
+        cov[7] = cxy
+        cov[35] = cyaw
         msg.pose.covariance = cov
         self.init_pub.publish(msg)
+
+    def on_scan(self, msg):
+        self.scan = msg
+
+    def scan_points(self, max_points=160):
+        """Latest scan as [[x, y], ...] metres in the base_link frame."""
+        msg = self.scan
+        if msg is None:
+            return []
+        try:
+            t = self.tf_buffer.lookup_transform(
+                'base_link', msg.header.frame_id, Time())
+        except TransformException:
+            return []
+        q = t.transform.rotation
+        yaw_l = 2.0 * math.atan2(q.z, q.w)
+        c, s = math.cos(yaw_l), math.sin(yaw_l)
+        tx, ty = t.transform.translation.x, t.transform.translation.y
+        n = len(msg.ranges)
+        step = max(1, n // max_points)
+        out = []
+        for i in range(0, n, step):
+            r = msg.ranges[i]
+            if not (msg.range_min < r < msg.range_max) or math.isinf(r) \
+                    or math.isnan(r):
+                continue
+            a = msg.angle_min + i * msg.angle_increment
+            lx, ly = r * math.cos(a), r * math.sin(a)
+            out.append([round(tx + c * lx - s * ly, 3),
+                        round(ty + s * lx + c * ly, 3)])
+        return out
 
     def send_goal(self, xy):
         msg = PoseStamped()
@@ -489,10 +611,14 @@ class MissionManager(Node):
             }
         sx, sy = self.view.world_to_frac(self.source[0], self.source[1])
         out['sx'], out['sy'] = sx, sy
+        out['wm'] = self.view.cols * self.reader.resolution
+        out['hm'] = self.view.rows * self.reader.resolution
+        out['yaw'] = 0.0
         if pose is not None:
             fx, fy = self.view.world_to_frac(pose[0], pose[1])
             out['rx'], out['ry'] = fx, fy
             out['ryaw'] = -pose[2]          # image y axis points down
+            out['yaw'] = pose[2]            # world yaw, radians
         return out
 
     def request_goto(self, fx, fy, clean, ret):
@@ -510,6 +636,17 @@ class MissionManager(Node):
     def request_here(self):
         self.commands.put(('here',))
         return {'ok': True, 'message': 'Re-setting position.'}
+
+    def request_scan(self):
+        return {'pts': self.scan_points()}
+
+    def request_setpose(self, fx, fy, yaw_rad):
+        if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+            return {'ok': False, 'message': 'Outside the map.'}
+        x, y = self.view.frac_to_world(fx, fy)
+        self.commands.put(('setpose', x, y, math.degrees(yaw_rad)))
+        return {'ok': True,
+                'message': f'Setting position to ({x:.2f}, {y:.2f}).'}
 
     def request_reset(self):
         with self.lock:
@@ -542,15 +679,19 @@ class MissionManager(Node):
             self.leg_start = time.monotonic() + 0.5
             self.set_state('RETURNING', 'Reset: returning to source...',
                            'source')
-        elif cmd[0] == 'here':
-            # The person has carried the robot to the source: re-set pose.
-            self.cancel_motion()
-            self.cancel_pub.publish(Bool(data=True))
-            self.pending_goal = None
+        elif cmd[0] in ('here', 'setpose'):
+            if cmd[0] == 'here':
+                self.start_pose = (self.source[0], self.source[1],
+                                   self.source[2], 0.25, 0.0685)
+                text = 'Re-setting position at the source...'
+            else:
+                # Aligned by the person on the map: trust it, small spread.
+                self.start_pose = (cmd[1], cmd[2], cmd[3], 0.02, 0.01)
+                text = f'Setting position to ({cmd[1]:.2f}, {cmd[2]:.2f})...'
+            self.stop_robot()
             self.init_sent = 0
             self.last_init_time = 0.0
-            self.set_state('STARTING',
-                           'Re-setting position at the source...', '')
+            self.set_state('STARTING', text, '')
 
     def finish_or_return(self):
         if self.opt_return:
@@ -637,10 +778,10 @@ class MissionManager(Node):
     def localize_step(self, now):
         pose = self.map_pose()
         if self.init_sent >= 2 and pose is not None:
-            dist = math.hypot(pose[0] - self.source[0],
-                              pose[1] - self.source[1])
+            dist = math.hypot(pose[0] - self.start_pose[0],
+                              pose[1] - self.start_pose[1])
             if dist < self.init_tol:
-                self.set_state('IDLE', 'Ready at source.', '')
+                self.set_state('IDLE', 'Position set. Ready.', '')
                 return
         if now - self.last_init_time >= 1.5:
             self.last_init_time = now
